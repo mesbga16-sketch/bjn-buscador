@@ -14,7 +14,7 @@ Herramienta de acceso no oficial a la [Base de Jurisprudencia Nacional pública 
 | Accesibilidad | Se agregaron etiquetas asociadas a campos, estados ARIA, foco visible, navegación por teclado en las tarjetas y roles para los controles interactivos. |
 | MCP | Los dos servidores MCP ahora envían los nombres de campos que espera la API, admiten sinónimos y pueden recibir `BJN_BASE_URL` por variable de entorno. |
 | Pruebas | Se agregaron pruebas unitarias para extracción, orden, deduplicación y clasificación de citas. |
-| Smoke test | GitHub Actions comprueba cada hora la disponibilidad de las tres instancias, la coincidencia entre la segunda tarjeta y su detalle, y falla ante respuestas HTTP 5xx. También puede iniciarse manualmente desde Actions. |
+| Smoke test | GitHub Actions comprueba cada hora la disponibilidad de las tres instancias y la coincidencia entre la segunda tarjeta y su detalle. Reintenta respuestas HTTP 5xx de arranque durante un máximo de 120 segundos, registra las que se recuperan y falla si persisten o si una validación funcional no pasa. También puede iniciarse manualmente desde Actions. |
 
 ## Ejecución local
 
@@ -41,7 +41,7 @@ Para comprobar las instancias públicas mediante el smoke test:
 python3 scripts/render_smoke_test.py
 ```
 
-La automatización de GitHub Actions se ejecuta cada hora, a los 17 minutos, y permite una ejecución manual. Si la prueba detecta un estado no saludable, un HTTP 5xx o una diferencia entre la segunda sentencia seleccionada y el detalle abierto, el workflow termina en fallo y GitHub Actions lo marca en la pestaña Actions.
+La automatización de GitHub Actions se ejecuta cada hora, a los 17 minutos, y permite una ejecución manual. Las respuestas HTTP 5xx en la portada o en `/api/status` se reintentan durante una ventana total de hasta 120 segundos por instancia; las respuestas que se recuperan quedan registradas como transitorias. Si el servicio no responde, un 5xx persiste, otro recurso devuelve 5xx o falla una validación funcional, el workflow termina en fallo y GitHub Actions lo marca en la pestaña Actions.
 
 ## Despliegue en Render
 

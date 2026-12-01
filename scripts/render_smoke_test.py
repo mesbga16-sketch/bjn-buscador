@@ -3,7 +3,9 @@
 
 Checks service/worker readiness, searches for more than 10 results, opens the
 second result card, and asserts that its identifier matches the detail title.
-Any observed HTTP 5xx response also fails the run.
+A 5xx during initial startup is retried for up to 120 seconds; recovered 5xx
+responses are reported as transient. Persistent 5xx and functional failures
+still fail the run.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
@@ -28,7 +31,8 @@ TARGETS = [
 SEARCH_TEXT = "despido abusivo"
 RESULT_LIMIT = "20 resultados"
 SEARCH_TIMEOUT_MS = 120_000
-WORKER_READY_TIMEOUT_SECONDS = 120
+STARTUP_TIMEOUT_SECONDS = 120
+HOME_RETRY_INTERVAL_SECONDS = 5
 WORKER_READY_POLL_SECONDS = 5
 
 
@@ -38,6 +42,7 @@ class CheckResult:
     checks: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     http_5xx: list[dict[str, Any]] = field(default_factory=list)
+    transient_http_5xx: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +51,7 @@ class CheckResult:
             "checks": self.checks,
             "errors": self.errors,
             "http_5xx": self.http_5xx,
+            "transient_http_5xx": self.transient_http_5xx,
         }
 
 
@@ -63,71 +69,255 @@ def first_sentence_id(text: str) -> str | None:
     return normalized_id(match.group(1)) if match else None
 
 
-async def wait_for_worker_ready(page: Any, base_url: str, result: CheckResult) -> bool:
-    """Poll after waking the site so a cold start does not create a false failure."""
-    deadline = time.monotonic() + WORKER_READY_TIMEOUT_SECONDS
+def _add_unique(items: list[dict[str, Any]], item: dict[str, Any]) -> None:
+    if item not in items:
+        items.append(item)
+
+
+def _is_home_navigation(response: Any, page: Any, base_url: str) -> bool:
+    """Return true only for the main-frame navigation to the service root."""
+    try:
+        if not response.request.is_navigation_request():
+            return False
+        if response.frame != page.main_frame:
+            return False
+        target = urlsplit(base_url)
+        requested = urlsplit(response.url)
+        return (
+            requested.scheme.lower() == target.scheme.lower()
+            and requested.netloc.lower() == target.netloc.lower()
+            and requested.path in ("", "/")
+        )
+    except Exception:
+        return False
+
+
+def record_http_response(
+    response: Any,
+    page: Any,
+    base_url: str,
+    result: CheckResult,
+    home_5xx: list[dict[str, Any]] | None = None,
+) -> None:
+    """Buffer only the initial root navigation's 5xx for bounded retry."""
+    if response.status < 500:
+        return
+
+    item = {"status": response.status, "url": response.url}
+    if home_5xx is not None and _is_home_navigation(response, page, base_url):
+        _add_unique(home_5xx, item)
+        return
+    _add_unique(result.http_5xx, item)
+
+
+def _finalize_home_5xx(
+    result: CheckResult,
+    home_5xx: list[dict[str, Any]],
+    *,
+    recovered: bool,
+) -> None:
+    destination = result.transient_http_5xx if recovered else result.http_5xx
+    for item in home_5xx:
+        _add_unique(destination, item)
+
+
+async def navigate_home_until_ready(
+    page: Any,
+    base_url: str,
+    result: CheckResult,
+    deadline: float,
+) -> Any | None:
+    """Retry HTTP 5xx on the initial page load until the shared startup deadline."""
+    home_5xx: list[dict[str, Any]] = []
+    retry_active = [True]
+
+    def on_response(response: Any) -> None:
+        record_http_response(
+            response,
+            page,
+            base_url,
+            result,
+            home_5xx if retry_active[0] else None,
+        )
+
+    page.on("response", on_response)
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _finalize_home_5xx(result, home_5xx, recovered=False)
+                status = home_5xx[-1]["status"] if home_5xx else "sin respuesta"
+                result.errors.append(
+                    "La página principal no quedó disponible dentro de "
+                    f"{STARTUP_TIMEOUT_SECONDS}s; último HTTP={status}"
+                )
+                return None
+
+            try:
+                response = await page.goto(
+                    base_url,
+                    wait_until="domcontentloaded",
+                    timeout=max(1, min(60_000, int(remaining * 1000))),
+                )
+            except Exception as exc:
+                remaining = deadline - time.monotonic()
+                if home_5xx and remaining > 0:
+                    await asyncio.sleep(min(HOME_RETRY_INTERVAL_SECONDS, remaining))
+                    continue
+                if home_5xx:
+                    _finalize_home_5xx(result, home_5xx, recovered=False)
+                    result.errors.append(
+                        "La página principal no se recuperó de HTTP "
+                        f"{home_5xx[-1]['status']} dentro de "
+                        f"{STARTUP_TIMEOUT_SECONDS}s"
+                    )
+                    return None
+                _finalize_home_5xx(result, home_5xx, recovered=False)
+                result.errors.append(
+                    f"Error al cargar la página principal: {type(exc).__name__}: {exc}"
+                )
+                return None
+
+            if response is None:
+                remaining = deadline - time.monotonic()
+                if home_5xx and remaining > 0:
+                    await asyncio.sleep(min(HOME_RETRY_INTERVAL_SECONDS, remaining))
+                    continue
+                if home_5xx:
+                    _finalize_home_5xx(result, home_5xx, recovered=False)
+                    result.errors.append(
+                        "La página principal no se recuperó de HTTP "
+                        f"{home_5xx[-1]['status']} dentro de "
+                        f"{STARTUP_TIMEOUT_SECONDS}s"
+                    )
+                    return None
+                _finalize_home_5xx(result, home_5xx, recovered=False)
+                result.errors.append("La página principal no devolvió una respuesta HTTP")
+                return None
+
+            if response.status == 200:
+                # Playwright emits the response event before page.goto returns.
+                _finalize_home_5xx(result, home_5xx, recovered=True)
+                return response
+
+            if response.status >= 500 and _is_home_navigation(response, page, base_url):
+                # Defensive fallback in case a Playwright implementation omits
+                # the page-level response event for the main navigation.
+                record_http_response(response, page, base_url, result, home_5xx)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(HOME_RETRY_INTERVAL_SECONDS, remaining))
+                    continue
+
+                _finalize_home_5xx(result, home_5xx, recovered=False)
+                result.errors.append(
+                    "La página principal siguió respondiendo HTTP "
+                    f"{response.status} durante {STARTUP_TIMEOUT_SECONDS}s"
+                )
+                return None
+
+            # Any non-200 response remains a functional failure; do not classify
+            # an earlier 5xx as recovered unless the root actually returned 200.
+            _finalize_home_5xx(result, home_5xx, recovered=False)
+            result.errors.append(f"La página principal respondió {response.status}")
+            return None
+    finally:
+        retry_active[0] = False
+
+
+async def wait_for_worker_ready(
+    page: Any,
+    base_url: str,
+    result: CheckResult,
+    deadline: float,
+) -> bool:
+    """Poll /api/status until ready or the per-service startup deadline expires."""
     last_status: int | None = None
     last_data: dict[str, Any] = {}
-    saw_5xx = False
+    worker_5xx: list[dict[str, Any]] = []
 
     while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
         try:
             response = await page.request.get(
-                f"{base_url}/api/status", timeout=10_000
+                f"{base_url}/api/status",
+                timeout=max(1, min(10_000, int(remaining * 1000))),
             )
             last_status = response.status
             if response.status >= 500:
-                item = {"status": response.status, "url": response.url}
-                if item not in result.http_5xx:
-                    result.http_5xx.append(item)
-                saw_5xx = True
+                _add_unique(
+                    worker_5xx,
+                    {"status": response.status, "url": response.url},
+                )
             try:
                 last_data = await response.json()
             except Exception:
                 last_data = {}
             if response.status == 200 and last_data.get("worker_ready") is True:
+                for item in worker_5xx:
+                    _add_unique(result.transient_http_5xx, item)
                 result.checks.append("/api/status HTTP 200 y worker_ready=true")
                 return True
         except Exception as exc:
             last_data = {"request_error": f"{type(exc).__name__}: {exc}"}
 
-        await asyncio.sleep(WORKER_READY_POLL_SECONDS)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            await asyncio.sleep(min(WORKER_READY_POLL_SECONDS, remaining))
 
+    for item in worker_5xx:
+        _add_unique(result.http_5xx, item)
     result.errors.append(
         "El worker no quedó listo dentro de "
-        f"{WORKER_READY_TIMEOUT_SECONDS}s; último status HTTP={last_status}, "
+        f"{STARTUP_TIMEOUT_SECONDS}s; último status HTTP={last_status}, "
         f"respuesta={json.dumps(last_data, ensure_ascii=False)}"
     )
-    if saw_5xx:
-        result.errors.append("Se observó al menos una respuesta HTTP 5xx al consultar /api/status")
+    if worker_5xx:
+        result.errors.append(
+            "Se mantuvieron respuestas HTTP 5xx al consultar /api/status "
+            "durante la ventana de arranque"
+        )
     return False
+
+
+async def wait_for_search_completion(page: Any) -> None:
+    """Wait for search results or surface the UI's explicit search error."""
+    await page.wait_for_function(
+        """() => document.body.innerText.includes('resultados encontrados') ||
+            (document.getElementById('status')?.innerText || '').trim().startsWith('Error:')""",
+        timeout=SEARCH_TIMEOUT_MS,
+    )
+    status_text = (await page.locator("#status").inner_text()).strip()
+    if status_text.startswith("Error:"):
+        raise RuntimeError(
+            f"Error de búsqueda reportado por la aplicación: {status_text}"
+        )
 
 
 async def run_one(browser: Any, base_url: str) -> CheckResult:
     result = CheckResult(url=base_url)
     page = await browser.new_page()
-
-    def record_response(response: Any) -> None:
-        if response.status >= 500:
-            item = {"status": response.status, "url": response.url}
-            if item not in result.http_5xx:
-                result.http_5xx.append(item)
-
-    page.on("response", record_response)
+    startup_deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
 
     try:
-        home_response = await page.goto(
-            base_url, wait_until="domcontentloaded", timeout=60_000
+        home_response = await navigate_home_until_ready(
+            page, base_url, result, startup_deadline
         )
-        if home_response and home_response.status >= 500:
-            record_response(home_response)
-        if not home_response or home_response.status != 200:
-            status = home_response.status if home_response else "sin respuesta"
-            result.errors.append(f"La página principal respondió {status}")
+        if not home_response:
             return result
 
-        await page.locator("#s-texto").wait_for(timeout=30_000)
-        if not await wait_for_worker_ready(page, base_url, result):
+        remaining = startup_deadline - time.monotonic()
+        if remaining <= 0:
+            result.errors.append(
+                f"Se agotó la ventana de arranque de {STARTUP_TIMEOUT_SECONDS}s"
+            )
+            return result
+        await page.locator("#s-texto").wait_for(
+            timeout=max(1, min(30_000, int(remaining * 1000)))
+        )
+        if not await wait_for_worker_ready(
+            page, base_url, result, startup_deadline
+        ):
             return result
 
         await page.locator("#s-texto").fill(SEARCH_TEXT)
@@ -139,10 +329,7 @@ async def run_one(browser: Any, base_url: str) -> CheckResult:
         await page.get_by_role("button", name="Buscar", exact=True).click(
             timeout=15_000
         )
-        await page.wait_for_function(
-            "document.body.innerText.includes('resultados encontrados')",
-            timeout=SEARCH_TIMEOUT_MS,
-        )
+        await wait_for_search_completion(page)
 
         body_text = await page.locator("body").inner_text()
         count_match = re.search(r"(\d+)\s+resultados encontrados", body_text)
