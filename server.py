@@ -1,7 +1,6 @@
 """
-BJN Buscador - Servidor Flask + Playwright
-v12: hardening de scraping - timeouts explícitos, try/except granulares,
-     BeautifulSoup para extracción de texto, PLAYWRIGHT_BROWSERS_PATH fijo.
+BJN Buscador - Servidor Flask + API pública del BJN
+Adaptador del endpoint JSON público del BJN con timeouts y extracción de texto.
 - POST /api/buscar  -> devuelve {job_id} inmediatamente (no bloquea)
 - GET  /api/job/:id -> devuelve {status:'pending'|'done'|'error', ...}
 - POST /api/detalle -> idem
@@ -19,9 +18,159 @@ from citations import extraer_citas
 app = Flask(__name__, static_folder='public')
 PORT = int(os.environ.get('PORT', 3737))
 
-BJN_SIMPLE = 'https://bjn.poderjudicial.gub.uy/BJNPUBLICA/busquedaSimple.seam'
+BJN_BASE_URL = os.environ.get(
+    'BJN_BASE_URL', 'https://bjn.poderjudicial.gub.uy'
+).rstrip('/')
+BJN_SIMPLE = f'{BJN_BASE_URL}/'
+BJN_API_SEARCH = f'{BJN_BASE_URL}/api/search'
+BJN_PAGE_SIZE = 10
+BJN_API_TIMEOUT_SECONDS = float(os.environ.get('BJN_API_TIMEOUT_SECONDS', '60'))
 IMPO_BASE = 'https://impo.com.uy/bases'
 IMPO_TIPO_PATH = {'ley': 'leyes', 'decreto': 'decretos', 'decreto_ley': 'decretos-ley'}
+
+_BJN_SEARCH_TYPE_MAP = {
+    'TODAS_LAS_PALABRAS': 'todos',
+    'FRASE_EXACTA': 'frase',
+    'ALGUNA_PALABRA': 'alguna',
+    'MAXIMIZAR_RESULTADOS': 'maximizar',
+    'TODOS': 'todos',
+    'FRASE': 'frase',
+    'ALGUNA': 'alguna',
+    'MAXIMIZAR': 'maximizar',
+}
+_BJN_SORT_MAP = {
+    'RELEVANCIA': 'Relevancia',
+    'FECHA_DESCENDENTE': 'Fecha descendente',
+    'FECHA_ASCENDENTE': 'Fecha ascendente',
+}
+
+
+def _bjn_build_search_payload(data: dict, page: int = 1) -> dict:
+    """Translate the app's legacy controls into the current public BJN API."""
+    tipo = str(data.get('tipoBusqueda') or 'TODAS_LAS_PALABRAS').strip().upper()
+    orden = str(data.get('ordenar') or 'RELEVANCIA').strip().upper()
+    try:
+        page_number = max(1, int(page))
+    except (TypeError, ValueError):
+        page_number = 1
+    payload = {
+        'searchQuery': re.sub(r'\s+', ' ', str(data.get('texto') or '')).strip(),
+        'tipoBusqueda': _BJN_SEARCH_TYPE_MAP.get(tipo, 'todos'),
+        'ordenarPor': _BJN_SORT_MAP.get(orden, 'Relevancia'),
+        'page': page_number,
+        'size': BJN_PAGE_SIZE,
+    }
+    if 'sinonimos' in data:
+        payload['sinonimos'] = bool(data.get('sinonimos'))
+    return payload
+
+
+def _bjn_page_info(payload: dict, page: int) -> dict:
+    hits_block = payload.get('hits') or {}
+    total_block = hits_block.get('total', 0)
+    if isinstance(total_block, dict):
+        total = int(total_block.get('value') or 0)
+        relation = str(total_block.get('relation') or 'eq').lower()
+    else:
+        total = int(total_block or 0)
+        relation = 'eq'
+    page_number = max(1, int(page))
+    has_next = page_number * BJN_PAGE_SIZE < total
+    if relation == 'gte' and total >= 10_000:
+        has_next = True
+    return {
+        'hasNext': has_next,
+        'hasPrev': page_number > 1,
+        'pageText': f'Página {page_number} · {total:,} resultados'.replace(',', '.'),
+    }
+
+
+def _bjn_fetch_search_page(data: dict, page: int = 1) -> tuple[list[dict], dict]:
+    """Fetch one page from the BJN's current public JSON search endpoint."""
+    request_data = _bjn_build_search_payload(data, page=page)
+    response = httpx.post(
+        BJN_API_SEARCH,
+        json=request_data,
+        headers={
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Origin': BJN_BASE_URL,
+            'Referer': BJN_SIMPLE,
+            'User-Agent': 'BJN-Buscador/2.0',
+        },
+        timeout=httpx.Timeout(BJN_API_TIMEOUT_SECONDS, connect=10.0),
+    )
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code == 429 and payload.get('requiresCaptcha'):
+        raise RuntimeError(
+            'El BJN solicitó una verificación CAPTCHA para esta búsqueda. '
+            'No se pudo continuar automáticamente.'
+        )
+    if response.status_code < 200 or response.status_code >= 300:
+        message = payload.get('message') or payload.get('error') or response.text[:300]
+        raise RuntimeError(f'La API actual del BJN respondió HTTP {response.status_code}: {message}')
+    hits_block = payload.get('hits')
+    if not isinstance(hits_block, dict) or not isinstance(hits_block.get('hits'), list):
+        raise RuntimeError('La API actual del BJN devolvió un formato de resultados no reconocido.')
+    return hits_block['hits'], _bjn_page_info(payload, page)
+
+
+def _bjn_plain_text(markup: str) -> str:
+    soup = BeautifulSoup(str(markup or ''), 'html.parser')
+    for tag in soup(['script', 'style', 'head']):
+        tag.decompose()
+    text = re.sub(r'\s+', ' ', soup.get_text(separator=' ', strip=True)).strip()
+    return re.sub(r'\s+([,.;:!?])', r'\1', text)
+
+
+def _bjn_extract_snippet(text: str, query: str, limit: int = 400) -> str:
+    plain = _bjn_plain_text(text)
+    if len(plain) <= limit:
+        return plain
+    query_terms = [term for term in re.findall(r'\w+', query or '', flags=re.UNICODE) if len(term) > 1]
+    positions = [match.start() for term in query_terms
+                 if (match := re.search(re.escape(term), plain, flags=re.IGNORECASE))]
+    start = max(0, min(positions, default=0) - limit // 3)
+    end = min(len(plain), start + limit)
+    if end < len(plain):
+        end = plain.rfind(' ', start, end) or end
+    snippet = plain[start:end].strip()
+    return ('…' if start else '') + snippet + ('…' if end < len(plain) else '')
+
+
+def _bjn_map_hit_to_result(hit: dict, query: str = '') -> dict:
+    source = hit.get('_source') or {}
+    number = str(source.get('numero') or '').strip()
+    decision_type = str(source.get('tipo') or '').strip()
+    court = str(source.get('sede') or '').strip()
+    procedure = str(source.get('procedimiento') or '').strip()
+    full_text = str(source.get('textoSensible') or '')
+    title = f'Sentencia N.º {number}' if number else 'Sentencia sin identificador'
+    return {
+        'index': 0,
+        'titulo': title,
+        'numero': number,
+        'tipo': decision_type,
+        'tribunal': court,
+        'proceso': procedure,
+        'iue': str(source.get('ficha') or '').strip(),
+        'extracto': _bjn_extract_snippet(full_text, query),
+        '_bjn_id': str(hit.get('_id') or ''),
+    }
+
+
+def _bjn_detail_from_hit(hit: dict) -> dict:
+    source = hit.get('_source') or {}
+    number = str(source.get('numero') or '').strip()
+    title = f'Sentencia N.º {number}' if number else 'Sentencia sin identificador'
+    return {
+        'titulo': title,
+        'detalle': _bjn_plain_text(source.get('textoSensible') or ''),
+        'popup_url': BJN_SIMPLE,
+    }
 
 # IA opcional: la clave permanece en las variables del servidor y nunca se envía al frontend.
 AI_API_KEY = os.environ.get('OPENAI_API_KEY', '').strip()
@@ -37,6 +186,9 @@ _ai_requests_lock = threading.Lock()
 JOB_TTL_SECONDS = int(os.environ.get('JOB_TTL_SECONDS', '300'))
 _jobs      = {}
 _jobs_lock = threading.Lock()
+_BJN_HIT_CACHE = {}
+_BJN_HIT_CACHE_TTL = int(os.environ.get('BJN_HIT_CACHE_TTL', '300'))
+_BJN_HIT_CACHE_MAX = 250
 
 
 def _purge_jobs():
@@ -73,6 +225,41 @@ def _finish_job(jid, result=None, error=None):
             _jobs[jid]['error']  = error
             _jobs[jid]['completed_at'] = time.monotonic()
 
+
+def _bjn_cache_hit(hit: dict) -> None:
+    hit_id = str(hit.get('_id') or '').strip()
+    if not hit_id:
+        return
+    now = time.monotonic()
+    with _jobs_lock:
+        expired = [
+            key for key, (created, _) in _BJN_HIT_CACHE.items()
+            if now - created > _BJN_HIT_CACHE_TTL
+        ]
+        for key in expired:
+            _BJN_HIT_CACHE.pop(key, None)
+        _BJN_HIT_CACHE[hit_id] = (now, hit)
+        while len(_BJN_HIT_CACHE) > _BJN_HIT_CACHE_MAX:
+            oldest = min(_BJN_HIT_CACHE, key=lambda key: _BJN_HIT_CACHE[key][0])
+            _BJN_HIT_CACHE.pop(oldest, None)
+
+
+def _bjn_get_cached_hit(hit_id: str | None) -> dict | None:
+    key = str(hit_id or '').strip()
+    if not key:
+        return None
+    now = time.monotonic()
+    with _jobs_lock:
+        entry = _BJN_HIT_CACHE.get(key)
+        if not entry:
+            return None
+        created, hit = entry
+        if now - created > _BJN_HIT_CACHE_TTL:
+            _BJN_HIT_CACHE.pop(key, None)
+            return None
+        _BJN_HIT_CACHE[key] = (now, hit)
+        return hit
+
 # ─── Worker thread dedicado para Playwright ───────────────────────────────────
 _task_queue = queue.Queue()
 
@@ -84,236 +271,69 @@ _state = {
 }
 _state_lock = threading.Lock()
 
-def _playwright_worker():
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
-
-    try:
-        pw      = sync_playwright().start()
-        browser = pw.chromium.launch(headless=True)
-        ctx     = browser.new_context(locale='es-UY')
-        page    = ctx.new_page()
-    except Exception as exc:
-        message = f'No se pudo iniciar el motor de consulta: {exc}'
-        with _state_lock:
-            _state['ready'] = False
-            _state['error'] = message
-        # Completar como error las tareas que hayan llegado mientras iniciaba.
-        while True:
-            task = _task_queue.get()
-            if task is None:
-                return
-            _finish_job(task.get('jid'), error=message)
+def _bjn_job_worker():
+    """Process searches directly against the current public BJN JSON API."""
+    current_bjn_page = 0
+    current_bjn_hits = []
+    current_bjn_pagination = {'hasNext': False, 'hasPrev': False, 'pageText': ''}
+    last_search_data = {}
 
     with _state_lock:
-        _state['page'] = page
-        _state['ctx']  = ctx
         _state['ready'] = True
         _state['error'] = None
 
-    # ── JavaScript helpers ────────────────────────────────────────────────────
-
-    EXTRACT_JS = """() => {
-        const links = document.querySelectorAll('a[onclick*="lnkTituloSentencia"]');
-        if (!links.length) return [];
-        return Array.from(links).map((a, i) => {
-            const tr      = a.closest('tr');
-            const extracto = tr ? tr.innerText.replace(a.innerText, '').trim() : '';
-            return { index: i, titulo: a.innerText.trim(),
-                     extracto: extracto.substring(0, 400) };
-        });
-    }"""
-
-    PAGINATION_JS = r"""() => {
-        const all = Array.from(document.querySelectorAll('a, input[type="submit"], input[type="button"]'));
-        const label = el => `${el.textContent || ''} ${el.value || ''} ${el.name || ''} ${el.id || ''}`.trim();
-        const nextEl = all.find(el => /^(siguiente|>>|>)$/i.test((el.textContent || el.value || '').trim())
-            || /(?:sigLink|siguiente|next)/i.test(label(el)));
-        const prevEl = all.find(el => /^(anterior|<<|<)$/i.test((el.textContent || el.value || '').trim())
-            || /(?:antLink|anterior|prev)/i.test(label(el)));
-        const pageInfo = document.querySelector('.rf-ds-pg-cnt, [class*="pageCount"], [class*="pageInfo"]');
-        return { hasNext: !!nextEl, hasPrev: !!prevEl,
-                 pageText: pageInfo ? pageInfo.textContent.trim().replace(/\s+/g,' ') : '' };
-    }"""
-
-    GO_PAGE_JS = """(pats) => {
-        const all = Array.from(document.querySelectorAll('a, input[type="submit"], input[type="button"]'));
-        const direction = pats.includes('siguiente') ? 'next' : 'prev';
-        const names = direction === 'next'
-            ? /(?:sigLink|siguiente|next)/i
-            : /(?:antLink|anterior|prev)/i;
-        const byName = all.find(e => names.test(`${e.name || ''} ${e.id || ''}`));
-        if (byName) { byName.click(); return true; }
-        for (const pat of pats) {
-            const el = all.find(e => (e.textContent || e.value || '').trim().toLowerCase() === pat);
-            if (el) { el.click(); return true; }
-        }
-        return false;
-    }"""
-
-    # ── Funciones de búsqueda ─────────────────────────────────────────────────
-
-    # La página oficial del BJN muestra diez resultados por lote. Conservamos
-    # el número de página e índice originales para que el detalle siga apuntando
-    # a la sentencia correcta cuando se cargan varios lotes.
-    current_bjn_page = 0
-    last_search_data = {}
-
     def normalize_bjn_query(value):
-        """Normaliza espacios y Unicode sin alterar las palabras de la consulta."""
         text = unicodedata.normalize('NFKC', str(value or '')).replace('\u00a0', ' ')
         return re.sub(r'\s+', ' ', text).strip()
 
     def result_identity(result):
-        """Identidad estable para no repetir una sentencia entre lotes solapados."""
-        titulo = normalize_bjn_query(result.get('titulo', '')).casefold()
-        numero = normalize_bjn_query(result.get('numero', '')).casefold()
-        return numero or titulo
+        number = normalize_bjn_query(result.get('numero', '')).casefold()
+        title = normalize_bjn_query(result.get('titulo', '')).casefold()
+        return number or title
 
-    def tag_page_results(raw, page_number):
+    def tag_page_results(results, page_number):
         return [
-            {**result, '_bjn_page': page_number, '_bjn_index': index}
-            for index, result in enumerate(raw)
+            {**result, 'index': index, '_bjn_page': page_number, '_bjn_index': index}
+            for index, result in enumerate(results)
         ]
 
-    def wait_results(timeout_ms=25000):
-        """Espera a que aparezcan links de resultados. No lanza excepción si no hay."""
-        try:
-            page.wait_for_selector('a[onclick*="lnkTituloSentencia"]', timeout=timeout_ms)
-        except Exception:
-            pass
-
     def do_search(data):
-        nonlocal current_bjn_page, last_search_data
-        texto         = normalize_bjn_query(data.get('texto', ''))
-        tipo_busqueda = data.get('tipoBusqueda', 'TODAS_LAS_PALABRAS')
-        ordenar       = data.get('ordenar', 'RELEVANCIA')
-        sinonimos     = bool(data.get('sinonimos', False))
-
-        # La verificación usa un timeout menor para que una cita no localizada no bloquee todo el job.
-        verify_mode = bool(data.get('_verificacion_bjn'))
-        navigation_timeout = 25000 if verify_mode else 40000
-        try:
-            page.goto(BJN_SIMPLE, wait_until='domcontentloaded', timeout=navigation_timeout)
-        except PWTimeout:
-            page.goto(BJN_SIMPLE, wait_until='commit', timeout=15000)
-        selector_timeout = 18000 if verify_mode else 15000
-        try:
-            page.wait_for_selector('#formBusqueda\\:cajaQuery', timeout=selector_timeout)
-        except PWTimeout:
-            page.goto(BJN_SIMPLE, wait_until='domcontentloaded', timeout=25000 if verify_mode else 40000)
-            page.wait_for_selector('#formBusqueda\\:cajaQuery', timeout=selector_timeout)
-
-        if texto:
-            page.fill('#formBusqueda\\:cajaQuery', texto)
-
-        # Mostrar opciones avanzadas si están ocultas
-        try:
-            checked = page.eval_on_selector('#formBusqueda\\:chkMasOpciones', 'el => el.checked')
-            if not checked:
-                page.click('#formBusqueda\\:chkMasOpciones')
-                page.wait_for_timeout(500)
-        except Exception:
-            pass  # El checkbox puede no existir en todos los estados
-
-        try:
-            page.select_option('select[name="formBusqueda:j_id44:j_id48"]', tipo_busqueda)
-        except Exception:
-            pass
-
-        try:
-            page.select_option('select[name="formBusqueda:j_id52:j_id56"]', ordenar)
-        except Exception:
-            pass
-
-        # El selector oficial de sinónimos aparece dentro de las opciones avanzadas.
-        try:
-            page.locator('#formBusqueda\\:decSinonimos\\:chkSinonimos').set_checked(
-                sinonimos, timeout=5000)
-        except Exception:
-            pass
-
-        page.click('#formBusqueda\\:Search')
-        wait_results(15000 if verify_mode else 25000)
-
-        raw        = page.evaluate(EXTRACT_JS)
-        pagination = page.evaluate(PAGINATION_JS)
-        if os.environ.get('BJN_DEBUG_PAGINATION'):
-            print('BJN_SEARCH', len(raw), raw[0].get('titulo') if raw else '', pagination, flush=True)
+        nonlocal current_bjn_page, current_bjn_hits, current_bjn_pagination, last_search_data
+        query = normalize_bjn_query(data.get('texto', ''))
+        request_data = {**data, 'texto': query}
+        hits, pagination = _bjn_fetch_search_page(request_data, page=1)
+        current_bjn_hits = hits
         current_bjn_page = 1
-        last_search_data = dict(data)
-        return raw, pagination
+        current_bjn_pagination = pagination
+        last_search_data = dict(request_data)
+        for hit in hits:
+            _bjn_cache_hit(hit)
+        results = [_bjn_map_hit_to_result(hit, query) for hit in hits]
+        return results, pagination
 
     def do_pagina(direction):
-        nonlocal current_bjn_page
-        pats = ['siguiente', '>>', '>'] if direction == 'next' else ['anterior', '<<', '<']
-        selector = '#formResultados\\:sigLink' if direction == 'next' else '#formResultados\\:antLink'
-        previous_titles = set()
-        try:
-            previous_titles = {x.inner_text().strip() for x in page.locator('a[onclick*="lnkTituloSentencia"]').all()}
-        except Exception:
-            pass
-
-        raw = []
-        pagination = {}
-        changed = False
-        for attempt in range(3):
-            before = ''
-            try:
-                before = page.locator('a[onclick*="lnkTituloSentencia"]').first.inner_text().strip()
-            except Exception:
-                pass
-            try:
-                page.locator(selector).click(timeout=10000)
-                clicked = True
-            except Exception:
-                clicked = page.evaluate(GO_PAGE_JS, pats)
-            if not clicked:
-                raise ValueError('No hay más páginas.')
-
-            # El BJN actualiza la tabla mediante dos peticiones AJAX. Esperar
-            # un lote nuevo y estable evita capturar la respuesta intermedia.
-            if before:
-                deadline = time.monotonic() + 15000 / 1000
-                last_title = before
-                stable_since = None
-                while time.monotonic() < deadline:
-                    page.wait_for_timeout(500)
-                    try:
-                        current_title = page.locator('a[onclick*="lnkTituloSentencia"]').first.inner_text().strip()
-                    except Exception:
-                        current_title = ''
-                    if current_title and current_title != before:
-                        if current_title == last_title:
-                            if stable_since is None:
-                                stable_since = time.monotonic()
-                            if time.monotonic() - stable_since >= 3:
-                                break
-                        else:
-                            stable_since = None
-                        last_title = current_title
-                    else:
-                        stable_since = None
-            else:
-                page.wait_for_timeout(2500)
-
-            wait_results()
-            raw = page.evaluate(EXTRACT_JS)
-            pagination = page.evaluate(PAGINATION_JS)
-            current_titles = {x.get('titulo', '').strip() for x in raw}
-            changed = bool(current_titles) and bool(current_titles - previous_titles)
-            if changed:
-                break
-            if os.environ.get('BJN_DEBUG_PAGINATION'):
-                print('BJN_PAGE_RETRY', direction, attempt + 1, len(raw), raw[0].get('titulo') if raw else '', flush=True)
-            page.wait_for_timeout(1000)
-
-        if not changed:
-            # No devolver el mismo lote como si fuera otra página.
-            raise RuntimeError('El BJN no devolvió un lote de resultados distinto.')
-        current_bjn_page = current_bjn_page + 1 if direction == 'next' else max(1, current_bjn_page - 1)
-        if os.environ.get('BJN_DEBUG_PAGINATION'):
-            print('BJN_PAGE', direction, len(raw), raw[0].get('titulo') if raw else '', pagination, flush=True)
-        return tag_page_results(raw, current_bjn_page), pagination
+        nonlocal current_bjn_page, current_bjn_hits, current_bjn_pagination
+        if not last_search_data or current_bjn_page < 1:
+            raise ValueError('Primero realizá una búsqueda en el BJN.')
+        if direction not in ('next', 'prev'):
+            raise ValueError("La dirección debe ser 'next' o 'prev'.")
+        target_page = current_bjn_page + (1 if direction == 'next' else -1)
+        if target_page < 1:
+            raise ValueError('Ya estás en la primera página de resultados.')
+        if direction == 'next' and not current_bjn_pagination.get('hasNext'):
+            raise ValueError('No hay más páginas.')
+        if direction == 'prev' and not current_bjn_pagination.get('hasPrev'):
+            raise ValueError('Ya estás en la primera página de resultados.')
+        hits, pagination = _bjn_fetch_search_page(last_search_data, page=target_page)
+        if not hits:
+            raise ValueError('El BJN no devolvió resultados para esa página.')
+        current_bjn_hits = hits
+        current_bjn_page = target_page
+        current_bjn_pagination = pagination
+        for hit in hits:
+            _bjn_cache_hit(hit)
+        results = [_bjn_map_hit_to_result(hit, last_search_data.get('texto', '')) for hit in hits]
+        return tag_page_results(results, target_page), pagination
 
     def do_search_pages(data):
         try:
@@ -321,121 +341,56 @@ def _playwright_worker():
         except (TypeError, ValueError):
             requested = 1
         requested = max(1, min(5, requested))
-        raw, pagination = do_search(data)
-        results = []
-        seen = set()
-
-        def append_unique(items):
-            for item in items:
-                identity = result_identity(item)
-                if identity in seen:
-                    continue
-                seen.add(identity)
-                results.append(item)
-
-        append_unique(tag_page_results(raw, 1))
+        results, pagination = do_search(data)
+        combined = tag_page_results(results, 1)
+        seen = {result_identity(result) for result in combined}
         loaded = 1
         pagination_warning = None
         while loaded < requested and pagination.get('hasNext'):
             try:
-                raw, pagination = do_pagina('next')
-            except Exception:
-                # El BJN puede tardar o devolver dos veces el mismo lote al
-                # actualizar la tabla por AJAX. No perder el primer lote válido:
-                # se entrega lo encontrado y se informa que la paginación quedó
-                # incompleta. El botón Siguiente permanece disponible para reintentar.
+                next_results, pagination = do_pagina('next')
+            except Exception as exc:
                 pagination_warning = (
-                    f'Se entregó el primer lote ({len(results)} resultado(s)); '
-                    'la carga de más páginas no se pudo confirmar todavía. '
-                    'Los resultados mostrados son válidos.'
+                    f'Se entregó el primer lote ({len(combined)} resultado(s)); '
+                    f'la carga de páginas adicionales falló: {exc}'
                 )
                 break
             loaded += 1
-            append_unique(raw)
-        return results, pagination, loaded, pagination_warning
+            for result in next_results:
+                identity = result_identity(result)
+                if identity not in seen:
+                    seen.add(identity)
+                    combined.append(result)
+        return combined, pagination, loaded, pagination_warning
 
-
-    def do_detalle(index, page_number=None):
-        nonlocal current_bjn_page
+    def do_detalle(index, page_number=None, bjn_id=None):
+        nonlocal current_bjn_page, current_bjn_hits, current_bjn_pagination
         try:
             target_page = max(1, int(page_number or current_bjn_page or 1))
         except (TypeError, ValueError):
-            target_page = current_bjn_page or 1
-        if target_page != current_bjn_page:
+            target_page = max(1, current_bjn_page or 1)
+        hit = _bjn_get_cached_hit(bjn_id) if bjn_id else None
+        if hit is None:
             if not last_search_data:
                 raise ValueError('No hay una búsqueda activa para recuperar esta sentencia.')
-            do_search(last_search_data)
-            for _ in range(1, target_page):
-                do_pagina('next')
-        """
-        Obtiene el texto completo de la sentencia en la posición 'index'.
-
-        Estrategia robusta:
-        1. ctx.expect_page() captura el popup real que el BJN abre via window.open
-           (más confiable que interceptar window.open manualmente).
-        2. popup_page.content() + BeautifulSoup extrae el texto del HTML directamente,
-           sin depender del rendering CSS (funciona en headless sin GPU).
-        3. Timeouts explícitos en cada paso con fallback graceful.
-        """
-        links = page.query_selector_all('a[onclick*="lnkTituloSentencia"]')
-        if not links or index >= len(links):
-            raise ValueError('Resultado no encontrado.')
-
-        titulo = links[index].inner_text().strip()
-
-        # ── Paso 1: capturar el popup ─────────────────────────────────────────
-        popup_page = None
-        try:
-            with ctx.expect_page(timeout=22000) as popup_info:
-                links[index].click()
-            popup_page = popup_info.value
-        except PWTimeout:
-            raise ValueError('Esta sentencia no tiene texto publicado en el BJN.')
-        except Exception as e:
-            raise ValueError(f'No se pudo abrir el detalle: {e}')
-
-        # ── Paso 2: esperar carga del popup ───────────────────────────────────
-        try:
-            popup_page.wait_for_load_state('domcontentloaded', timeout=15000)
-        except PWTimeout:
-            pass  # Continuar con lo que haya cargado
-        except Exception:
-            pass
-
-        try:
-            # networkidle asegura que el AJAX de RichFaces terminó
-            popup_page.wait_for_load_state('networkidle', timeout=8000)
-        except Exception:
-            pass  # No es crítico; continuar igual
-
-        # ── Paso 3: extraer HTML y cerrar popup ───────────────────────────────
-        popup_url = popup_page.url
-        try:
-            html = popup_page.content()
-        except Exception as e:
+            if target_page != current_bjn_page or not current_bjn_hits:
+                current_bjn_hits, current_bjn_pagination = _bjn_fetch_search_page(
+                    last_search_data, page=target_page
+                )
+                current_bjn_page = target_page
+                for cached_hit in current_bjn_hits:
+                    _bjn_cache_hit(cached_hit)
             try:
-                popup_page.close()
-            except Exception:
-                pass
-            raise ValueError(f'No se pudo leer el contenido del popup: {e}')
-        finally:
-            try:
-                popup_page.close()
-            except Exception:
-                pass
+                hit = current_bjn_hits[int(index)]
+            except (IndexError, TypeError, ValueError):
+                raise ValueError('Resultado no encontrado en la página seleccionada.')
+            if bjn_id and str(hit.get('_id') or '') != str(bjn_id):
+                raise ValueError(
+                    'La sentencia seleccionada ya no coincide con los resultados actuales. '
+                    'Volvé a realizar la búsqueda y elegí nuevamente el resultado.'
+                )
+        return _bjn_detail_from_hit(hit)
 
-        # ── Paso 4: parsear con BeautifulSoup ────────────────────────────────
-        # BeautifulSoup extrae el texto del HTML sin depender del rendering CSS.
-        # Esto es necesario en entornos headless sin GPU donde innerText puede
-        # devolver '' aunque el HTML tenga contenido.
-        soup = BeautifulSoup(html, 'html.parser')
-        for tag in soup(['script', 'style', 'head']):
-            tag.decompose()
-        detalle_text = soup.get_text(separator='\n', strip=True)
-
-        return {'titulo': titulo, 'detalle': detalle_text, 'popup_url': popup_url}
-
-    BJN_VERIFY_MAX_PAGES = int(os.environ.get('BJN_VERIFY_MAX_PAGES', '3'))
 
     def _bjn_query_variants(cita):
         """Construye consultas canónicas sin perder el identificador original."""
@@ -601,7 +556,7 @@ def _playwright_worker():
                     'pages_loaded': current_bjn_page,
                 })
             elif t == 'detalle':
-                res = do_detalle(task['index'], task.get('page'))
+                res = do_detalle(task['index'], task.get('page'), task.get('bjn_id'))
                 _finish_job(jid, result=res)
             elif t == 'verificar':
                 citas = do_verificar(task['texto'])
@@ -631,7 +586,14 @@ def parse_title(titulo: str) -> dict:
     return {'numero': '', 'tipo': '', 'tribunal': '', 'proceso': titulo}
 
 def process_raw_results(raw: list) -> list:
-    return [{**r, **parse_title(r['titulo'])} for r in raw]
+    processed = []
+    for result in raw:
+        item = {**parse_title(result.get('titulo', '')), **result}
+        for field in ('numero', 'tipo', 'tribunal', 'proceso'):
+            if result.get(field):
+                item[field] = result[field]
+        processed.append(item)
+    return processed
 
 
 def _normalizar_identificador(value: str) -> str:
@@ -1003,7 +965,13 @@ def detalle():
         return jsonify({'error': 'La página de la sentencia no es válida.'}), 400
     if page < 1:
         return jsonify({'error': 'La página de la sentencia no es válida.'}), 400
-    jid = _submit_job({'type': 'detalle', 'index': index, 'page': page})
+    task = {'type': 'detalle', 'index': index, 'page': page}
+    bjn_id = str(data.get('bjn_id') or '').strip()
+    if bjn_id:
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', bjn_id):
+            return jsonify({'error': 'El identificador de sentencia no es válido.'}), 400
+        task['bjn_id'] = bjn_id
+    jid = _submit_job(task)
     return jsonify({'job_id': jid})
 
 @app.route('/api/verificar', methods=['POST'])
@@ -1310,7 +1278,7 @@ async def combined_app(scope, receive, send):
 # ─── Arranque ─────────────────────────────────────────────────────────────────
 
 _worker_thread = threading.Thread(
-    target=_playwright_worker, daemon=True, name='playwright-worker')
+    target=_bjn_job_worker, daemon=True, name='bjn-job-worker')
 _worker_thread.start()
 
 if __name__ == '__main__':

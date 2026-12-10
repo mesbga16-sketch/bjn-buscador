@@ -18,11 +18,10 @@ Herramienta de acceso no oficial a la [Base de Jurisprudencia Nacional pública 
 
 ## Ejecución local
 
-La aplicación requiere Python 3.11 o posterior, las dependencias de `requirements.txt` y el navegador Chromium de Playwright.
+La aplicación requiere Python 3.11 o posterior y las dependencias de `requirements.txt`. Las búsquedas y los detalles se consultan mediante la API pública JSON del BJN; Chromium no es necesario para ejecutar el servidor. Playwright y Chromium sí se usan si ejecutás localmente el smoke test de las instancias públicas.
 
 ```bash
 pip install -r requirements.txt
-playwright install chromium
 PORT=3737 python3 server.py
 ```
 

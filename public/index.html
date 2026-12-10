@@ -1297,6 +1297,7 @@ function resultadoCompacto(r) {
     tribunal: r.tribunal || '',
     proceso: r.proceso || '',
     extracto: r.extracto || '',
+    _bjn_id: r._bjn_id || '',
     sourcePage: Number.isInteger(r._bjn_page) ? r._bjn_page : 1,
     sourceIndex: Number.isInteger(r._bjn_index) ? r._bjn_index : 0,
   };
@@ -2256,11 +2257,12 @@ function renderResults(data) {
       card.dataset.resultId = resultId;
       card.dataset.sourcePage = String(sourcePage);
       card.dataset.sourceIndex = String(sourceIndex);
-      card.onclick   = () => cargarDetalle(sourceIndex, card, sourcePage);
+      const bjnId = typeof r._bjn_id === 'string' ? r._bjn_id : '';
+      card.onclick   = () => cargarDetalle(sourceIndex, card, sourcePage, bjnId);
       card.onkeydown = (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
-          cargarDetalle(sourceIndex, card, sourcePage);
+          cargarDetalle(sourceIndex, card, sourcePage, bjnId);
         }
       };
 
@@ -2307,7 +2309,7 @@ function renderResults(data) {
 
 // ─── Detalle ───────────────────────────────────────────────────────────────
 
-async function cargarDetalle(index, cardEl, pageNumber = 1) {
+async function cargarDetalle(index, cardEl, pageNumber = 1, bjnId = '') {
   document.querySelectorAll('.result-card').forEach(c => c.classList.remove('selected'));
   if (cardEl) cardEl.classList.add('selected');
 
@@ -2316,6 +2318,7 @@ async function cargarDetalle(index, cardEl, pageNumber = 1) {
   const detailGen = ++_detailGen;
   const detailSignal = _detailAbort.signal;
   const payload = { index, page: pageNumber };
+  if (bjnId) payload.bjn_id = bjnId;
 
   // Mostrar panel de carga INMEDIATAMENTE y hacer scroll hacia él
   const panel = document.getElementById('detail-panel');

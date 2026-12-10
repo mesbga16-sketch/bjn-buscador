@@ -22,7 +22,7 @@ def _load_server_without_background_integrations():
     original_start = threading.Thread.start
 
     def start_unless_playwright_worker(thread, *args, **kwargs):
-        if thread.name == 'playwright-worker':
+        if thread.name in {'playwright-worker', 'bjn-job-worker'}:
             return None
         return original_start(thread, *args, **kwargs)
 
@@ -64,6 +64,22 @@ class DetailRouteTests(unittest.TestCase):
             'type': 'detalle',
             'index': 1,
             'page': 2,
+        })
+
+    @patch.object(server, '_submit_job', return_value='detail-job')
+    def test_preserves_official_result_id_for_selected_detail(self, submit_job):
+        response = self.client.post(
+            '/api/detalle',
+            json={'index': 0, 'page': 1, 'bjn_id': '55762'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {'job_id': 'detail-job'})
+        submit_job.assert_called_once_with({
+            'type': 'detalle',
+            'index': 0,
+            'page': 1,
+            'bjn_id': '55762',
         })
 
     @patch.object(server, '_submit_job', return_value='detail-job')
