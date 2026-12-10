@@ -93,6 +93,14 @@ class FakeRequestContext:
 
 
 class RenderSmokeRetryTests(unittest.IsolatedAsyncioTestCase):
+    def test_detail_title_parser_accepts_the_actual_panel_title(self):
+        self.assertEqual(smoke.detail_sentence_id("Sentencia N.º 226/2026"), "226/2026")
+
+    def test_detail_title_parser_rejects_a_truncated_result_excerpt(self):
+        self.assertIsNone(
+            smoke.detail_sentence_id("…tencia definitiva de segunda instancia")
+        )
+
     async def run_home_check(self, statuses):
         page = FakePage(statuses)
         result = smoke.CheckResult(url=BASE_URL)

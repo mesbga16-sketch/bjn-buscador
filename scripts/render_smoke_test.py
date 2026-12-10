@@ -69,6 +69,16 @@ def first_sentence_id(text: str) -> str | None:
     return normalized_id(match.group(1)) if match else None
 
 
+def detail_sentence_id(text: str) -> str | None:
+    """Extract an ID only from the detail panel's explicit title."""
+    match = re.match(
+        r"^\s*Sentencia\s+N[.º°]*\s+([A-Z0-9][A-Z0-9.-]*/\d{4})\s*$",
+        text or "",
+        flags=re.IGNORECASE,
+    )
+    return normalized_id(match.group(1)) if match else None
+
+
 def _add_unique(items: list[dict[str, Any]], item: dict[str, Any]) -> None:
     if item not in items:
         items.append(item)
@@ -369,15 +379,12 @@ async def run_one(browser: Any, base_url: str) -> CheckResult:
             "document.body.innerText.includes('Texto completo')",
             timeout=SEARCH_TIMEOUT_MS,
         )
-        detail_body = await page.locator("body").inner_text()
-        detail_ids = []
-        for line in detail_body.splitlines():
-            detail_id = first_sentence_id(line.strip())
-            if detail_id:
-                detail_ids.append(detail_id)
-        if expected_id not in detail_ids:
+        detail_title = (await page.locator("#detail-title").inner_text()).strip()
+        detail_id = detail_sentence_id(detail_title)
+        if expected_id != detail_id:
             result.errors.append(
-                f"El detalle no coincide: tarjeta={expected_id}, encabezados_detectados={detail_ids[:5]}"
+                f"El detalle no coincide: tarjeta={expected_id}, título={detail_title!r}, "
+                f"encabezado_detectado={detail_id!r}"
             )
         else:
             result.checks.append(f"Encabezado del detalle coincide: {expected_id}")
