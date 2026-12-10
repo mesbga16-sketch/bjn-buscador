@@ -131,8 +131,12 @@ def _bjn_extract_snippet(text: str, query: str, limit: int = 400) -> str:
     if len(plain) <= limit:
         return plain
     query_terms = [term for term in re.findall(r'\w+', query or '', flags=re.UNICODE) if len(term) > 1]
-    positions = [match.start() for term in query_terms
-                 if (match := re.search(re.escape(term), plain, flags=re.IGNORECASE))]
+    phrase_pattern = r'(?<!\w)' + r'\s+'.join(re.escape(term) for term in query_terms) + r'(?!\w)'
+    phrase_match = re.search(phrase_pattern, plain, flags=re.IGNORECASE) if query_terms else None
+    positions = ([phrase_match.start()] if phrase_match else [
+        match.start() for term in query_terms
+        if (match := re.search(re.escape(term), plain, flags=re.IGNORECASE))
+    ])
     start = max(0, min(positions, default=0) - limit // 3)
     end = min(len(plain), start + limit)
     if end < len(plain):

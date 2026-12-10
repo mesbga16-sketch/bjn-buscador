@@ -50,6 +50,17 @@ server = _load_server_without_background_integrations()
 
 
 class BJNApiAdapterTests(unittest.TestCase):
+    def test_extract_snippet_prioritizes_the_exact_contiguous_phrase(self):
+        text = (
+            'La discusión refiere a un accidente anterior y a la relación laboral. '
+            + ('Antecedentes procesales extensos. ' * 30)
+            + 'En el capítulo final se analiza el accidente laboral reclamado.'
+        )
+
+        snippet = server._bjn_extract_snippet(text, 'accidente laboral', limit=240)
+
+        self.assertIn('accidente laboral', snippet.lower())
+
     def test_maps_legacy_search_modes_and_sort_orders(self):
         cases = [
             ('TODAS_LAS_PALABRAS', 'todos'),
